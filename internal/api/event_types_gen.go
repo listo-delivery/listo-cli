@@ -15,6 +15,8 @@ var EventTypes = []string{
 	"delivery.rated",
 	"delivery.created",
 	"order.status_changed",
+	"conversation.handed_to_person",
+	"conversation.handoff_ended",
 }
 
 // SimulateScenarios are the courier scenarios a test key may ask for with
