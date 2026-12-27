@@ -2,9 +2,12 @@ package listen_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +130,7 @@ func cableOpts(url string) cable.Options {
 
 type run struct {
 	results []listen.Result
+	log     []string // results and notices, in the order they were reported
 	mu      sync.Mutex
 	ready   int
 	missed  []int
@@ -140,7 +144,7 @@ func (r *run) all() []listen.Result {
 	return append([]listen.Result(nil), r.results...)
 }
 
-func start(t *testing.T, srv *cabletest.Server, loc *local, apiURL string, types map[string]bool) *run {
+func start(t *testing.T, srv *cabletest.Server, loc *local, apiURL string, types map[string]bool, opts ...func(*listen.Session)) *run {
 	r := &run{done: make(chan error, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
@@ -152,8 +156,23 @@ func start(t *testing.T, srv *cabletest.Server, loc *local, apiURL string, types
 		Types:     types,
 		Now:       func() time.Time { return time.Date(2026, 11, 9, 17, 0, 0, 0, time.UTC) },
 		Ready:     func() { r.mu.Lock(); r.ready++; r.mu.Unlock() },
-		Result:    func(res listen.Result) { r.mu.Lock(); r.results = append(r.results, res); r.mu.Unlock() },
-		CatchUp:   func(n int, _ error) { r.mu.Lock(); r.missed = append(r.missed, n); r.mu.Unlock() },
+		Result: func(res listen.Result) {
+			r.mu.Lock()
+			r.results = append(r.results, res)
+			r.log = append(r.log, "result "+res.ID)
+			r.mu.Unlock()
+		},
+		Notice: func(n cable.Notice) {
+			if n.Kind == cable.NoticeClosedByServer {
+				r.mu.Lock()
+				r.log = append(r.log, "closed "+n.Reason)
+				r.mu.Unlock()
+			}
+		},
+		CatchUp: func(n int, _ error) { r.mu.Lock(); r.missed = append(r.missed, n); r.mu.Unlock() },
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	go func() { r.done <- s.Run(ctx) }()
 	return r
@@ -168,7 +187,7 @@ func TestForwardedBodyIsTheFramesBodyByteForByteAndVerifies(t *testing.T) {
 	})
 	loc := newLocal(t, 200)
 	r := start(t, srv, loc, newFakeAPI(t).URL, nil)
-	within(t, "the forward", func() bool { return len(loc.received()) == 1 })
+	within(t, "the result", func() bool { return len(r.all()) == 1 })
 	r.cancel()
 
 	sent := <-sentCh
@@ -316,5 +335,177 @@ func TestReconnectCatchesUpOnlyWhatWasMissedInOrderWithoutDuplicates(t *testing.
 	}
 	if want := "created_after=2026-11-09T17%3A59%3A00Z"; fake.query[0] != want {
 		t.Errorf("query = %q, want %q", fake.query[0], want)
+	}
+}
+
+// newHeldLocal is a local server that holds its answer until release is closed
+// (for good, when release is nil), and then 50 ms more. arrived is closed when
+// it has the first event.
+func newHeldLocal(t *testing.T, release <-chan struct{}) (*local, <-chan struct{}) {
+	l := &local{code: 204}
+	arrived, quit := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	l.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		l.mu.Lock()
+		l.got = append(l.got, received{body: b, header: r.Header.Clone()})
+		l.mu.Unlock()
+		once.Do(func() { close(arrived) })
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		case <-quit:
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+		w.WriteHeader(l.code)
+	}))
+	t.Cleanup(l.Close)
+	t.Cleanup(func() { close(quit) }) // runs before Close, which waits for the handlers
+	return l, arrived
+}
+
+// oneEventServer sends one event. With a reason, it ends the session once the
+// local server has the event, and closes closed when the CLI has closed its
+// socket.
+func oneEventServer(t *testing.T, arrived <-chan struct{}, reason string, closed chan struct{}) *cabletest.Server {
+	quit := make(chan struct{})
+	srv := cabletest.New(t, func(c *cabletest.Conn) {
+		_ = c.Handshake()
+		frameEvent(c, "evt_1", "delivery.updated", "2026-11-09T18:00:00Z")
+		if reason != "" {
+			select {
+			case <-arrived:
+			case <-quit:
+				return
+			}
+			_ = c.Disconnect(reason, false)
+		}
+		c.Hold(30 * time.Second)
+		if reason != "" {
+			close(closed)
+		}
+	})
+	t.Cleanup(func() { close(quit) })
+	return srv
+}
+
+// patientSocket keeps the quiet fake server from looking dead on a slow machine.
+func patientSocket(s *listen.Session) { s.Cable.PingTimeout = 30 * time.Second }
+
+// The limit of these two waits only turns a hang into a failure. It is shorter
+// than the 30 seconds a delivery is given.
+func waitFor(t *testing.T, what string, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func ended(t *testing.T, r *run) error {
+	t.Helper()
+	select {
+	case err := <-r.done:
+		return err
+	case <-time.After(20 * time.Second):
+		t.Fatal("Run did not end")
+		return nil
+	}
+}
+
+func TestTheEventInHandIsFinishedWhenListoEndsTheSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		probe        func(context.Context) error
+		want         error
+		log          []string
+	}{
+		{
+			name:   "server closing",
+			reason: "server_closing",
+			log:    []string{"result evt_1", "closed server_closing"},
+		},
+		{
+			name:   "key revoked",
+			reason: "remote",
+			probe:  func(context.Context) error { return &api.Error{Status: 401} },
+			want:   cable.ErrKeyRevoked,
+			log:    []string{"result evt_1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed := make(chan struct{})
+			loc, arrived := newHeldLocal(t, closed)
+			srv := oneEventServer(t, arrived, tc.reason, closed)
+			r := start(t, srv, loc, newFakeAPI(t).URL, nil, patientSocket, func(s *listen.Session) { s.Cable.Probe = tc.probe })
+
+			if err := ended(t, r); !errors.Is(err, tc.want) {
+				t.Errorf("Run = %v, want %v", err, tc.want)
+			}
+			res := r.all()
+			if len(res) != 1 || res[0].Status != 204 || res[0].Err != nil {
+				t.Errorf("results = %+v", res)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if !slices.Equal(r.log, tc.log) {
+				t.Errorf("reported %q, want %q", r.log, tc.log)
+			}
+		})
+	}
+}
+
+func TestCtrlCCutsTheDeliveryUnderWay(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		want         error
+	}{
+		{name: "while listening", want: context.Canceled},
+		// The session had already ended cleanly.
+		{name: "while finishing after the server closed", reason: "server_closing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loc, arrived := newHeldLocal(t, nil)
+			closed := make(chan struct{})
+			srv := oneEventServer(t, arrived, tc.reason, closed)
+			r := start(t, srv, loc, newFakeAPI(t).URL, nil, patientSocket)
+
+			waitFor(t, "the delivery", arrived)
+			if tc.reason != "" {
+				waitFor(t, "the socket to close", closed)
+			}
+			if res := r.all(); len(res) != 0 {
+				t.Fatalf("the delivery ended before Ctrl+C: %+v", res)
+			}
+			r.cancel()
+
+			if err := ended(t, r); !errors.Is(err, tc.want) {
+				t.Errorf("Run = %v, want %v", err, tc.want)
+			}
+			res := r.all()
+			if len(res) != 1 || !errors.Is(res[0].Err, context.Canceled) {
+				t.Errorf("results = %+v", res)
+			}
+		})
+	}
+}
+
+func TestADeliveryThatNeverAnswersEndsAtItsOwnLimitAfterTheClose(t *testing.T) {
+	loc, arrived := newHeldLocal(t, nil)
+	srv := oneEventServer(t, arrived, "server_closing", make(chan struct{}))
+	r := start(t, srv, loc, newFakeAPI(t).URL, nil, patientSocket, func(s *listen.Session) {
+		s.Forwarder.HTTP = &http.Client{Timeout: 2 * time.Second}
+	})
+
+	if err := ended(t, r); err != nil {
+		t.Errorf("Run = %v", err)
+	}
+	res := r.all()
+	var timeout *url.Error
+	if len(res) != 1 || !errors.As(res[0].Err, &timeout) || !timeout.Timeout() || errors.Is(res[0].Err, context.Canceled) {
+		t.Errorf("results = %+v, want one that ran out of time", res)
 	}
 }

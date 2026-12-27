@@ -30,6 +30,9 @@ import (
 //   - Handle runs on its own goroutine, one item at a time, in order: a slow
 //     consumer (a local server that takes seconds) must never stall the read
 //     loop, which would miss the ping deadline and look like a dead socket.
+//   - When the session ends, nothing still waiting is started, and the item in
+//     Handle is finished: only the caller's context cuts it short. A close by the
+//     server is announced after that item.
 type Feed[T any] struct {
 	// Decode reads a frame's payload; ok is false for a frame this feed ignores.
 	Decode func(payload json.RawMessage) (item T, ok bool)
@@ -80,15 +83,15 @@ func (f *Feed[T]) defaults() {
 	f.seen = map[string]struct{}{}
 }
 
-// Run drives client with this feed until client.Run returns, and returns what it
-// returned. It owns the worker goroutine.
+// Run drives client with this feed until client.Run returns, waits for the item
+// in hand, and returns what client.Run returned. It owns the worker goroutine.
 func (f *Feed[T]) Run(ctx context.Context, client *Client, cb Callbacks) error {
 	f.defaults()
 	wctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		f.work(wctx)
+		f.work(ctx, wctx.Done())
 	}()
 	// The feed's own bookkeeping first, then the caller's (Ready lines, say).
 	catchUp, user := f.subscribed(wctx), cb.Subscribed
@@ -99,25 +102,43 @@ func (f *Feed[T]) Run(ctx context.Context, client *Client, cb Callbacks) error {
 		}
 	}
 	cb.Message = f.message
+	// The close notice is held until the item in hand has had its say.
+	var closing *Notice
+	notify := cb.Notice
+	cb.Notice = func(n Notice) {
+		switch {
+		case n.Kind == NoticeClosedByServer:
+			closing = &n
+		case notify != nil:
+			notify(n)
+		}
+	}
 	err := client.Run(ctx, cb)
 	cancel()
 	<-done
+	if closing != nil && notify != nil {
+		notify(*closing)
+	}
 	return err
 }
 
-func (f *Feed[T]) work(ctx context.Context) {
+// work handles the queue until stop is closed. ctx is the caller's and goes to
+// Handle, so a stop leaves the item in hand to finish.
+func (f *Feed[T]) work(ctx context.Context, stop <-chan struct{}) {
 	for {
 		item, ok := f.next()
 		if !ok {
 			select {
-			case <-ctx.Done():
+			case <-stop:
 				return
 			case <-f.wake:
 				continue
 			}
 		}
-		if ctx.Err() != nil {
+		select {
+		case <-stop:
 			return
+		default:
 		}
 		id, _ := f.Key(item)
 		if !f.markSeen(id) {

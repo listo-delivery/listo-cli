@@ -272,3 +272,83 @@ func TestFeedCatchUpNeverForwardsAnItemFromTheSecondTheSessionStarted(t *testing
 		t.Errorf("released per catch-up = %v, want [1 0]", h.missed)
 	}
 }
+
+func TestFeedStartsNothingThatWasWaitingWhenTheServerCloses(t *testing.T) {
+	// The context Fetch gets is cancelled exactly when the feed stops taking
+	// items, so the first catch-up, which never returns before that, says when.
+	fetching, stopped := make(chan struct{}), make(chan struct{})
+	handling := make(chan struct{})
+	srv := cabletest.New(t, func(c *cabletest.Conn) {
+		_ = c.Handshake()
+		switch c.Index {
+		case 0:
+			c.Drop()
+		case 1:
+			select {
+			case <-fetching:
+			case <-c.Ctx.Done():
+			case <-time.After(20 * time.Second):
+			}
+			c.Drop()
+		default:
+			for _, id := range []string{"e1", "e2", "e3"} {
+				_ = c.Send(item{ID: id, At: time.Now()})
+			}
+			select {
+			case <-handling:
+			case <-time.After(20 * time.Second):
+			}
+			// Frames are read in order: e2 and e3 are queued before this one is.
+			_ = c.Disconnect("server_closing", false)
+			c.Hold(30 * time.Second)
+		}
+	})
+
+	h := &feedHarness{}
+	feed := newFeed(h, time.Now().Add(-time.Hour), func(ctx context.Context, _ time.Time, _ func(item) (bool, error)) error {
+		if h.fetches() == 1 {
+			close(fetching)
+			<-ctx.Done()
+			close(stopped)
+		}
+		return nil
+	})
+	var cut error
+	feed.Handle = func(ctx context.Context, i item) {
+		h.mu.Lock()
+		h.handled = append(h.handled, i.ID)
+		h.mu.Unlock()
+		if i.ID != "e1" {
+			return
+		}
+		close(handling)
+		select {
+		case <-stopped:
+			cut = ctx.Err()
+		case <-time.After(20 * time.Second):
+			t.Error("the feed never stopped")
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	opts := fast(srv.WSURL(), api.StaticKey("k"))
+	opts.PingTimeout = 30 * time.Second
+	done := make(chan error, 1)
+	go func() { done <- feed.Run(ctx, cable.New(opts), cable.Callbacks{}) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run = %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not end")
+	}
+	if got := h.list(); len(got) != 1 || got[0] != "e1" {
+		t.Errorf("handled = %v, want only [e1]", got)
+	}
+	if cut != nil {
+		t.Errorf("the item in hand was cut: %v", cut)
+	}
+}

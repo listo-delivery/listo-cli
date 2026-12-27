@@ -2,8 +2,10 @@ package logs_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -233,5 +235,168 @@ func TestCatchUpNeverPrintsARowFromTheSecondTheSessionStarted(t *testing.T) {
 	defer mu.Unlock()
 	if strings.Join(rows, ",") != "req_missed" {
 		t.Errorf("rows = %v, want only [req_missed]", rows)
+	}
+}
+
+// The limit of a wait only turns a hang into a failure.
+func waitFor(t *testing.T, what string, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// twoRows is a tail that is printing req_1 while req_2 waits its turn.
+type twoRows struct {
+	printing chan struct{} // the print of req_1 has begun
+	release  chan struct{} // lets that print return
+	stopped  chan struct{} // the tail has stopped taking rows
+	done     chan error
+	cancel   context.CancelFunc
+
+	mu      sync.Mutex
+	rows    []string
+	notices []string
+}
+
+// startTwoRows runs a tail against a socket that sends both rows on its third
+// connection, and then, with closes, ends the session.
+//
+// The first catch-up read is what says the tail has stopped: it is never
+// answered, and the tail gives it up exactly when it stops taking rows.
+func startTwoRows(t *testing.T, closes bool) *twoRows {
+	r := &twoRows{
+		printing: make(chan struct{}), release: make(chan struct{}), stopped: make(chan struct{}),
+		done: make(chan error, 1),
+	}
+	fetching, quit := make(chan struct{}), make(chan struct{})
+
+	var mu sync.Mutex
+	reads := 0
+	list := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		reads++
+		first := reads == 1
+		mu.Unlock()
+		if first {
+			close(fetching)
+			select {
+			case <-req.Context().Done():
+				close(r.stopped)
+			case <-quit:
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[],"has_more":false,"cursor":null}`))
+	}))
+	t.Cleanup(list.Close)
+
+	srv := cabletest.New(t, func(c *cabletest.Conn) {
+		_ = c.Handshake()
+		switch c.Index {
+		case 0:
+			c.Drop()
+		case 1:
+			select {
+			case <-fetching:
+			case <-quit:
+			}
+			c.Drop()
+		default:
+			for _, id := range []string{"req_1", "req_2"} {
+				row := logJSON(id, "api/v1/deliveries#create", 201, "2026-11-09T18:00:00Z")
+				_ = c.SendRaw(`{"identifier":"` + strings.ReplaceAll(cabletest.Identifier, `"`, `\"`) + `","message":{"type":"request_log","log":` + row + `}}`)
+			}
+			if closes {
+				select {
+				case <-r.printing:
+				case <-quit:
+					return
+				}
+				_ = c.Disconnect("server_closing", false)
+			}
+			c.Hold(30 * time.Second)
+		}
+	})
+	t.Cleanup(func() { close(quit) }) // runs before the servers close
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel = cancel
+	t.Cleanup(cancel)
+	s := &logs.Session{
+		Client: api.New(api.Options{BaseURL: list.URL, Tokens: api.StaticKey(keyToken)}),
+		Cable: cable.Options{
+			URL: srv.WSURL(), Tokens: api.StaticKey(keyToken), PingTimeout: 30 * time.Second,
+			Backoff: func(int) time.Duration { return 10 * time.Millisecond },
+		},
+		Filter: logs.Filter{Token: "lso_at_grant"},
+		Now:    func() time.Time { return time.Date(2026, 11, 9, 17, 0, 0, 0, time.UTC) },
+		Row: func(l api.RequestLog) {
+			if l.ID == "req_1" {
+				close(r.printing)
+				<-r.release
+			}
+			r.mu.Lock()
+			r.rows = append(r.rows, l.ID)
+			r.mu.Unlock()
+		},
+		Notice: func(n cable.Notice) {
+			if n.Kind == cable.NoticeClosedByServer {
+				r.mu.Lock()
+				r.notices = append(r.notices, n.Reason)
+				r.mu.Unlock()
+			}
+		},
+	}
+	go func() { r.done <- s.Run(ctx) }()
+	return r
+}
+
+// finish lets the print of req_1 return and waits for Run.
+func (r *twoRows) finish(t *testing.T) error {
+	t.Helper()
+	close(r.release)
+	select {
+	case err := <-r.done:
+		return err
+	case <-time.After(20 * time.Second):
+		t.Fatal("Run did not end")
+		return nil
+	}
+}
+
+func TestTailFinishesTheRowInHandWhenTheServerClosesAndStartsNoOther(t *testing.T) {
+	r := startTwoRows(t, true)
+	waitFor(t, "the tail to stop", r.stopped)
+
+	if err := r.finish(t); err != nil {
+		t.Errorf("Run = %v", err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Equal(r.rows, []string{"req_1"}) {
+		t.Errorf("rows = %v, want only [req_1]", r.rows)
+	}
+	if !slices.Equal(r.notices, []string{"server_closing"}) {
+		t.Errorf("closing notices = %v", r.notices)
+	}
+}
+
+func TestTailStopsOnCtrlC(t *testing.T) {
+	r := startTwoRows(t, false)
+	waitFor(t, "the first row", r.printing)
+	r.cancel()
+	waitFor(t, "the tail to stop", r.stopped)
+
+	if err := r.finish(t); !errors.Is(err, context.Canceled) {
+		t.Errorf("Run = %v, want context.Canceled", err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Equal(r.rows, []string{"req_1"}) {
+		t.Errorf("rows = %v, want only [req_1]", r.rows)
 	}
 }

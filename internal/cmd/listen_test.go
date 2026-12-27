@@ -53,30 +53,42 @@ func TestListenEndToEndForwardsASignedEventAndEndsWhenTheServerCloses(t *testing
 	var mu sync.Mutex
 	var gotBody []byte
 	var gotSig string
+	arrived := make(chan struct{}) // the local server has the event
+	closed := make(chan struct{})  // the CLI has closed its socket
+	quit := make(chan struct{})
+	var arrive sync.Once
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		gotBody, gotSig = b, r.Header.Get(signature.Header)
 		mu.Unlock()
+		arrive.Do(func() { close(arrived) })
+		// A slow handler: it answers after the session is over.
+		select {
+		case <-closed:
+		case <-r.Context().Done():
+			return
+		case <-quit:
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
 		w.WriteHeader(204)
 	}))
 	defer local.Close()
+	defer close(quit)
 
 	srv := cabletest.New(t, func(c *cabletest.Conn) {
 		_ = c.Handshake()
 		_ = c.Event("evt_9", "delivery.rated", body)
-		// Wait until the CLI has forwarded it, then revoke.
-		for i := 0; i < 400; i++ {
-			mu.Lock()
-			n := len(gotBody)
-			mu.Unlock()
-			if n > 0 {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+		// Wait until the CLI is forwarding it, then close the session.
+		select {
+		case <-arrived:
+		case <-quit:
+			return
 		}
 		_ = c.Disconnect("server_closing", false)
-		c.Hold(time.Second)
+		c.Hold(30 * time.Second)
+		close(closed)
 	})
 
 	dir := t.TempDir()
@@ -104,7 +116,7 @@ func TestListenEndToEndForwardsASignedEventAndEndsWhenTheServerCloses(t *testing
 	if err := json.Unmarshal([]byte(strings.TrimSpace(r.out)), &line); err != nil {
 		t.Fatalf("stdout is not one JSON object: %q", r.out)
 	}
-	if line["type"] != "delivery.rated" || line["id"] != "evt_9" || line["status"] != float64(204) {
+	if line["type"] != "delivery.rated" || line["id"] != "evt_9" || line["status"] != float64(204) || line["error"] != nil {
 		t.Errorf("line = %v", line)
 	}
 	if !strings.Contains(r.err, "Ready [TEST]. Your webhook signing secret is "+secret) {
